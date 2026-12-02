@@ -1,177 +1,230 @@
-import os
 import json
+import os
+import re
+import secrets
+import shlex
+import sys
 import time
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-def parse_cookies(raw_str):
-    raw_str = raw_str.strip()
-    if raw_str.startswith("["):
-        raw_cookies = json.loads(raw_str)
-        clean = []
-        for c in raw_cookies:
-            cookie_dict = {
-                "name": c["name"],
-                "value": c["value"],
-                "domain": c["domain"],
-                "path": c.get("path", "/"),
-                "secure": c.get("secure", False),
-                "httpOnly": c.get("httpOnly", False),
-            }
-            if "sameSite" in c and c["sameSite"] in ["Strict", "Lax", "None"]:
-                cookie_dict["sameSite"] = c["sameSite"]
-            clean.append(cookie_dict)
-        return clean
+from curl_cffi import requests
 
-    cookies = []
-    for line in raw_str.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) >= 7:
-            cookies.append({
-                "domain": parts[0],
-                "path": parts[2],
-                "secure": parts[3].upper() == "TRUE",
-                "expires": int(parts[4]) if parts[4].isdigit() else -1,
-                "name": parts[5],
-                "value": parts[6].strip()
-            })
-    return cookies
+IST = ZoneInfo("Asia/Kolkata")
+WINDOW_START = (8, 30)   # 8:30 AM IST
+WINDOW_END = (9, 28)     # 9:28 AM IST (2-min safety buffer before 9:30 AM)
+HARD_CUTOFF = (9, 30)    # Never execute after 9:30 AM IST
 
-def dismiss_overlays(page):
-    """Closes random Naukri chat drawers, promo modals, or cross buttons."""
-    overlay_Close_selectors = [
-        ".crossIcon",
-        ".chatBot-ic-cross",
-        "div.drawer-wrapper .crossIcon",
-        "button[aria-label='Close']"
-    ]
-    for sel in overlay_Close_selectors:
-        try:
-            loc = page.locator(sel).first
-            if loc.is_visible(timeout=500):
-                loc.click(timeout=1000)
-        except Exception:
-            pass
+SKIP_HEADERS = {
+    "host",
+    "content-length",
+    "accept-encoding",
+    "connection",
+}
 
-def run_attempt(p, cookies, attempt_num):
-    browser = p.chromium.launch(
-        channel="chrome",
-        headless=False,
-        args=[
-            "--disable-blink-features=AutomationControlled",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--window-size=1366,768"
-        ]
+
+def get_curl_command() -> str:
+    """Read raw 'Copy as cURL (bash)' from env var or local naukri_curl.txt."""
+    curl_cmd = os.getenv("NAUKRI_CURL", "").strip()
+    if not curl_cmd:
+        local_file = Path(__file__).with_name("naukri_curl.txt")
+        if local_file.exists():
+            curl_cmd = local_file.read_text(encoding="utf-8").strip()
+
+    if not curl_cmd:
+        raise RuntimeError(
+            "NAUKRI_CURL is empty. Add your Chrome 'Copy as cURL (bash)' to "
+            "GitHub Secrets (NAUKRI_CURL) or a local naukri_curl.txt file."
+        )
+    if "curl ^" in curl_cmd:
+        raise ValueError(
+            "Detected Windows CMD cURL format. In Chrome DevTools, choose "
+            "'Copy as cURL (bash)' instead of 'Copy as cURL (cmd)'."
+        )
+    return curl_cmd
+
+
+def _decode_ansi_c(match: re.Match) -> str:
+    raw = match.group(1)
+    replacements = {
+        r"\'": "'",
+        r'\"': '"',
+        r"\\": "\\",
+        r"\n": "\n",
+        r"\r": "\r",
+        r"\t": "\t",
+    }
+    decoded = re.sub(
+        r"\\(['\"\\nrt])",
+        lambda m: replacements[m.group(0)],
+        raw,
     )
-    context = browser.new_context(
-        viewport={"width": 1366, "height": 768},
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-    )
-    context.add_cookies(cookies)
-    page = context.new_page()
+    return shlex.quote(decoded)
 
-    page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
 
-    try:
-        print(f"[Attempt {attempt_num}] Navigating to Naukri profile...")
-        page.goto("https://www.naukri.com/mnjuser/profile", wait_until="domcontentloaded", timeout=60000)
+def parse_curl(curl_cmd: str) -> tuple[str, str, dict[str, str], str | None]:
+    """Parse a Chrome DevTools 'Copy as cURL (bash)' command."""
+    # Join multiline bash continuations and normalize $'...' quoting
+    normalized = re.sub(r"\\\r?\n", " ", curl_cmd).strip()
+    normalized = re.sub(r"\$'((?:[^'\\]|\\.)*)'", _decode_ansi_c, normalized)
 
-        # Wait for network activity to settle so React widgets finish hydrating
-        try:
-            page.wait_for_load_state("networkidle", timeout=15000)
-        except PlaywrightTimeoutError:
-            print("Networkidle timed out (background tracking scripts active), continuing...")
+    tokens = shlex.split(normalized, posix=True)
+    if not tokens or tokens[0] != "curl":
+        raise ValueError("NAUKRI_CURL must start with 'curl '.")
 
-        page.wait_for_timeout(4000)
+    method = None
+    url = None
+    headers: dict[str, str] = {}
+    body = None
 
-        print(f"Loaded URL: {page.url}")
-        print(f"Page Title: {page.title()}")
-
-        # Detect both hard redirects and soft logged-out states on the profile URL
-        if (
-            "login" in page.url.lower()
-            or "access denied" in page.title().lower()
-            or page.locator("input#usernameField, a#login_Layer").first.is_visible(timeout=1500)
-        ):
-            page.screenshot(path="debug_failure.png", full_page=True)
-            raise RuntimeError("Session expired or blocked by firewall! Please refresh NAUKRI_COOKIES in GitHub Secrets.")
-
-        dismiss_overlays(page)
-
-        # Scroll down in steps to trigger Naukri's IntersectionObserver lazy loading
-        print("Scrolling page to trigger lazy-loaded profile sections...")
-        for scroll_y in [250, 500, 200]:
-            page.mouse.wheel(0, scroll_y)
-            page.wait_for_timeout(800)
-
-        dismiss_overlays(page)
-
-        print("Looking for Resume Headline edit button...")
-        edit_btn = page.locator(
-            "#lazyResumeHead span.edit, "
-            ".resumeHeadline span.edit, "
-            "div.resumeHeadline .edit, "
-            "div:has(> div > span:has-text('Resume headline')) span.edit, "
-            "span.edit:has-text('Edit')"
-        ).first
-
-        edit_btn.scroll_into_view_if_needed(timeout=10000)
-        edit_btn.wait_for(state="visible", timeout=15000)
-        edit_btn.click()
-
-        page.wait_for_selector("#resumeHeadlineTxt", state="visible", timeout=10000)
-        textarea = page.locator("#resumeHeadlineTxt")
-        current_text = textarea.input_value().strip()
-
-        if current_text.endswith("."):
-            new_text = current_text[:-1]
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-X", "--request") and i + 1 < len(tokens):
+            method = tokens[i + 1].upper()
+            i += 2
+        elif tok in ("-H", "--header") and i + 1 < len(tokens):
+            header_line = tokens[i + 1]
+            if ":" in header_line and not header_line.startswith(":"):
+                k, v = header_line.split(":", 1)
+                if k.strip().lower() not in SKIP_HEADERS:
+                    headers[k.strip()] = v.strip()
+            i += 2
+        elif tok in ("-b", "--cookie") and i + 1 < len(tokens):
+            headers["Cookie"] = tokens[i + 1]
+            i += 2
+        elif tok in ("--data-raw", "--data-binary", "--data", "-d") and i + 1 < len(tokens):
+            body = tokens[i + 1]
+            i += 2
+        elif tok.startswith(("http://", "https://")) and url is None:
+            url = tok
+            i += 1
         else:
-            new_text = current_text + "."
+            i += 1
 
-        textarea.fill(new_text)
-        page.wait_for_timeout(1000)
+    if not url:
+        raise ValueError("Could not find request URL inside NAUKRI_CURL.")
+    if not method:
+        method = "POST" if body is not None else "GET"
 
-        print("Saving resume headline...")
-        save_btn = page.locator("form:has(#resumeHeadlineTxt) button:has-text('Save'), div.resumeHeadlineEdit button:has-text('Save')").first
-        save_btn.wait_for(state="visible", timeout=5000)
-        save_btn.click()
+    return method, url, headers, body
 
-        # Wait for the edit modal (#resumeHeadlineTxt) to disappear, confirming the save succeeded
-        page.locator("#resumeHeadlineTxt").wait_for(state="hidden", timeout=10000)
-        page.wait_for_timeout(3000)
-        print(f"Successfully updated Naukri profile headline! New length: {len(new_text)} chars.")
 
-    except Exception as e:
-        print(f"[Attempt {attempt_num}] Failed: {e}")
-        try:
-            page.screenshot(path="debug_failure.png", full_page=True)
-            print("Saved screenshot to debug_failure.png")
-        except Exception:
-            pass
-        raise e
-    finally:
-        browser.close()
+def _toggle_headline(obj, add_dot: bool) -> bool:
+    """Clean ASCII typos and alternate trailing dot so Naukri sees a fresh edit."""
+    changed = False
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "resumeHeadline" and isinstance(v, str):
+                clean = (
+                    v.replace("control?plane", "control-plane")
+                    .replace("lock?free", "lock-free")
+                    .replace(",SQLite", ", SQLite")
+                    .strip()
+                )
+                base = clean.rstrip(".")
+                obj[k] = f"{base}." if add_dot else base
+                changed = True
+            elif isinstance(v, (dict, list)):
+                if _toggle_headline(v, add_dot):
+                    changed = True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _toggle_headline(item, add_dot):
+                changed = True
+    return changed
 
-def update_profile():
-    cookies_raw = os.environ.get("NAUKRI_COOKIES")
-    if not cookies_raw:
-        raise ValueError("NAUKRI_COOKIES environment variable is missing!")
 
-    cookies = parse_cookies(cookies_raw)
+def prepare_payload(body: str | None) -> bytes | None:
+    if body is None:
+        return None
+    try:
+        parsed = json.loads(body)
+        add_dot = datetime.now(IST).timetuple().tm_yday % 2 == 0
+        if _toggle_headline(parsed, add_dot):
+            return json.dumps(parsed, ensure_ascii=True).encode("utf-8")
+    except json.JSONDecodeError:
+        pass
+    return body.encode("utf-8")
 
-    with sync_playwright() as p:
-        max_attempts = 2
-        for attempt in range(1, max_attempts + 1):
-            try:
-                run_attempt(p, cookies, attempt)
-                return
-            except Exception as e:
-                if attempt == max_attempts:
-                    raise e
-                print("Retrying in 5 seconds...")
-                time.sleep(5)
+
+def wait_for_random_ist_slot() -> None:
+    """Guarantee execution happens at a random minute strictly within 8:30-9:30 AM IST."""
+    if os.getenv("SKIP_WINDOW_CHECK", "false").lower() == "true":
+        print(f"[Manual Test] Skipping 8:30-9:30 AM IST wait. Current IST: {datetime.now(IST):%I:%M:%S %p}")
+        return
+
+    now = datetime.now(IST)
+    start_dt = now.replace(hour=WINDOW_START[0], minute=WINDOW_START[1], second=0, microsecond=0)
+    end_dt = now.replace(hour=WINDOW_END[0], minute=WINDOW_END[1], second=0, microsecond=0)
+    cutoff_dt = now.replace(hour=HARD_CUTOFF[0], minute=HARD_CUTOFF[1], second=0, microsecond=0)
+
+    # Reject runs triggered too early (>15 min before 8:30) or after 9:30 AM IST
+    if now < start_dt - timedelta(minutes=15) or now >= cutoff_dt:
+        print(
+            f"[Skipped] Current IST time ({now:%I:%M:%S %p}) is outside the "
+            f"8:30 AM - 9:30 AM IST window. Exiting safely."
+        )
+        sys.exit(0)
+
+    # If triggered slightly early (e.g. 8:25 AM), wait until 8:30 AM first
+    if now < start_dt:
+        pre_wait = int((start_dt - now).total_seconds())
+        print(f"Waiting {pre_wait}s until 8:30 AM IST window opens...")
+        time.sleep(pre_wait)
+        now = datetime.now(IST)
+
+    remaining = int((end_dt - now).total_seconds())
+    if remaining > 30:
+        delay = secrets.randbelow(remaining - 29) + 30
+        target_time = now + timedelta(seconds=delay)
+        print(
+            f"Current IST: {now:%I:%M:%S %p} | Sleeping {delay // 60}m {delay % 60}s "
+            f"-> Will update at {target_time:%I:%M:%S %p} IST"
+        )
+        time.sleep(delay)
+    else:
+        print(f"Running immediately inside closing window at {now:%I:%M:%S %p} IST.")
+
+
+def update_profile() -> None:
+    wait_for_random_ist_slot()
+
+    curl_cmd = get_curl_command()
+    method, url, headers, body = parse_curl(curl_cmd)
+    payload = prepare_payload(body)
+
+    print(f"[{datetime.now(IST):%Y-%m-%d %I:%M:%S %p} IST] Sending {method} -> {url}")
+
+    resp = requests.request(
+        method=method,
+        url=url,
+        headers=headers,
+        data=payload,
+        impersonate="chrome",
+        timeout=30,
+    )
+
+    print(f"HTTP Status: {resp.status_code}")
+    print(f"Response Preview: {resp.text[:300]}")
+
+    if resp.status_code in (401, 403):
+        raise RuntimeError(
+            f"Auth/Firewall rejected ({resp.status_code}). Refresh NAUKRI_CURL "
+            "from Chrome DevTools, or run locally on your Windows PC if GitHub's "
+            "non-Indian IP is being blocked."
+        )
+    if resp.status_code == 406:
+        raise RuntimeError(
+            "HTTP 406 Not Acceptable — Naukri rejected a header/token. "
+            "Re-capture NAUKRI_CURL from Chrome DevTools."
+        )
+    if not (200 <= resp.status_code < 300):
+        raise RuntimeError(f"Update failed with HTTP {resp.status_code}: {resp.text[:300]}")
+
+    print(f"Profile updated successfully at {datetime.now(IST):%I:%M:%S %p} IST!")
+
 
 if __name__ == "__main__":
     update_profile()
