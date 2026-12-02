@@ -1,42 +1,38 @@
 name: Naukri Auto Updater
 
 on:
-  schedule:
-    # Option 1 (Active): Runs every 3 hours at :53 IST (5:53 AM, 8:53 AM, 11:53 AM, 2:53 PM, 5:53 PM, 8:53 PM, 11:53 PM, 2:53 AM)
-    - cron: '23 */3 * * *'
-    
-    # Option 2 (Safer Daytime-Only): Uncomment below and comment out Option 1 to run only at 8:53 AM, 11:53 AM, 2:53 PM, and 5:53 PM IST
-    # - cron: '23 3,6,9,12 * * *'
   workflow_dispatch:
+    inputs:
+      skip_wait:
+        description: "Run immediately (skip 8:30-9:30 AM IST random wait)"
+        type: boolean
+        default: false
+  schedule:
+    # 3:00 AM UTC = 8:30 AM IST
+    # TIP: If you trigger this via cron-job.org webhook, delete these 2 'schedule' lines
+    # so it doesn't run twice a day.
+    - cron: "0 3 * * *"
 
 jobs:
   update-profile:
     runs-on: ubuntu-latest
+    timeout-minutes: 70
+
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Checkout repo
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
+          python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install playwright
-          playwright install chrome --with-deps
+        run: pip install -r requirements.txt
 
-      - name: Run Updater Script with Virtual Display
+      - name: Update Naukri Profile (Random 8:30-9:30 AM IST)
         env:
-          NAUKRI_COOKIES: ${{ secrets.NAUKRI_COOKIES }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" python update_naukri.py
-
-      - name: Upload Failure Screenshot
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug-screenshot
-          path: debug_failure.png
-          if-no-files-found: ignore
-          retention-days: 3
+          NAUKRI_CURL: ${{ secrets.NAUKRI_CURL }}
+          SKIP_WINDOW_CHECK: ${{ inputs.skip_wait || 'false' }}
+        run: python update_naukri.py
